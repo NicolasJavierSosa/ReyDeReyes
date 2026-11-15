@@ -182,10 +182,11 @@ public class VentaService {
 		BigDecimal cambio = BigDecimal.ZERO;
 		if (Boolean.TRUE.equals(metodo.getAfectaCaja())) {
 			entregado = request.payment().amountReceived() == null ? total : dinero(request.payment().amountReceived());
-			if (entregado.compareTo(total) < 0) {
+			// Se tolera una diferencia de centavos (ventas por monto: la cantidad solo admite 3 decimales)
+			if (total.subtract(entregado).compareTo(BigDecimal.ONE) >= 0) {
 				throw error("El monto entregado es menor al total");
 			}
-			cambio = dinero(entregado.subtract(total));
+			cambio = dinero(entregado.subtract(total).max(BigDecimal.ZERO));
 		}
 		Pago pago = new Pago();
 		pago.setVenta(venta);
@@ -273,9 +274,6 @@ public class VentaService {
 			.orElseThrow(() -> noEncontrado("Venta no encontrada"));
 		if (venta.getEstado() == EstadoVenta.ANULADA) {
 			return;
-		}
-		if (!"LOCAL".equals(venta.getCaja().getOrigen())) {
-			throw error("Esta venta se hizo desde la web y no se puede anular desde el local");
 		}
 		if (venta.getCaja().getEstado() != EstadoCaja.ABIERTA) {
 			throw error("La venta pertenece a una caja cerrada y ya no se puede anular");

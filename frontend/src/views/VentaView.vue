@@ -3,12 +3,8 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import Modal from '@/components/Modal.vue'
 import AperturaCaja from '@/components/AperturaCaja.vue'
 import DetalleVenta from '@/components/DetalleVenta.vue'
-import { productosApi } from '@/api/local'
-import { catalogo } from '@/datos/catalogo'
-import { ventaDatos } from '@/datos/venta'
-import { esNube } from '@/modo'
-import CierreCaja from '@/components/CierreCaja.vue'
-import type { MetodoPago, Producto, ProductoVenta, ResumenTesoreria, Uuid, VentaCheckoutRespuesta } from '@/api/tipos'
+import { categoriasApi, metodosPagoApi, productosApi, ventasApi } from '@/api/local'
+import type { MetodoPago, Producto, ProductoVenta, Uuid, VentaCheckoutRespuesta } from '@/api/tipos'
 import { calcularDescuentoCombos, definirCombos } from '@/composables/combos'
 import { useCaja } from '@/stores/caja'
 import { useAvisos } from '@/stores/avisos'
@@ -43,38 +39,20 @@ const resultados = ref<ProductoVenta[]>([])
 const inputCodigo = ref<HTMLInputElement | null>(null)
 
 const ultimaVenta = ref<VentaCheckoutRespuesta | null>(null)
-
-// Cierre de la caja de la web (en el local la caja se cierra desde Tesoreria)
-const cerrandoCaja = ref(false)
-const resumenCaja = ref<ResumenTesoreria | null>(null)
-
-async function abrirCierre() {
-  try {
-    resumenCaja.value = await ventaDatos.resumenCaja()
-    cerrandoCaja.value = true
-  } catch (e) {
-    avisos.error(e)
-  }
-}
-
-async function cajaCerrada() {
-  carrito.value = []
-  await caja.refrescar()
-}
 const verVentaId = ref<Uuid | null>(null)
 
 // ------------------------------------------------------------------ carga
 
 async function cargarProductos() {
   try {
-    productos.value = await catalogo.productos()
+    productos.value = await productosApi.listar()
   } catch (e) {
     avisos.error(e)
   }
 }
 
 onMounted(async () => {
-  await Promise.all([caja.refrescar(), cargarProductos(), ventaDatos.metodosPago().then((m) => (metodos.value = m)).catch(avisos.error)])
+  await Promise.all([caja.refrescar(), cargarProductos(), metodosPagoApi.listar(true).then((m) => (metodos.value = m)).catch(avisos.error)])
   enfocarCodigo()
   window.addEventListener('keydown', teclaGlobal)
 })
@@ -115,13 +93,12 @@ async function agregarPorCodigo() {
   if (!caja.estado.open) return avisos.mostrar('Abrí la caja para vender', 'error')
   const qty = Number(cantidadIngreso.value) > 0 ? Number(cantidadIngreso.value) : 1
   try {
-    const p = await ventaDatos.porCodigo(texto)
+    const p = await productosApi.porCodigo(texto)
     agregar(p, qty)
     codigo.value = ''
     cantidadIngreso.value = 1
-  } catch (e) {
-    const detalle = e instanceof Error && !/no encontrado/i.test(e.message) ? e.message : ''
-    avisos.mostrar(detalle || `Producto no encontrado o inactivo: ${texto}`, 'error')
+  } catch {
+    avisos.mostrar(`Producto no encontrado o inactivo: ${texto}`, 'error')
     inputCodigo.value?.select()
     return
   }
@@ -137,7 +114,7 @@ watch(busqueda, (texto) => {
   }
   temporizadorBusqueda = window.setTimeout(async () => {
     try {
-      resultados.value = await ventaDatos.buscar(texto.trim())
+      resultados.value = await productosApi.buscar(texto.trim())
     } catch {
       resultados.value = []
     }
@@ -199,23 +176,17 @@ function abrirRubro(r: Rubro) {
 }
 
 async function asegurarCategoria(nombre: string) {
-  const categorias = await catalogo.categorias()
+  const categorias = await categoriasApi.listar('all')
   const existente = categorias.find((c) => normalizar(c.nombre).includes(normalizar(nombre).slice(0, 6)))
   if (existente) {
-    if (!existente.activa) await catalogo.estadoCategoria(existente.id, true)
+    if (!existente.activa) await categoriasApi.cambiarEstado(existente.id, true)
     return existente
   }
-  await catalogo.crearCategoria(nombre)
-  const nueva = (await catalogo.categorias()).find((c) => normalizar(c.nombre) === normalizar(nombre))
-  if (!nueva) throw new Error('No se pudo crear la categoria')
-  return nueva
+  return categoriasApi.crear(nombre)
 }
 
 /** Productos "a granel": se venden por monto, sin control de stock real. */
 async function crearProductoDelRubro(nombre: string, precio: number) {
-  if (esNube) {
-    throw new Error('Los productos por monto nuevos se registran en el local (la web no maneja su stock). Los que ya existen se pueden vender desde aca.')
-  }
   const r = rubros[rubro.value!]
   const categoria = await asegurarCategoria(r.categoria)
   const creado = await productosApi.crear({
@@ -252,7 +223,7 @@ async function agregarPorMonto() {
     if (!(producto.price > 0)) return avisos.mostrar('El producto no tiene precio de venta', 'error')
     carrito.value.unshift({
       clave: claveLinea++, productId: producto.id, codigo: producto.barcode, nombre: producto.name, precio: monto,
-      qty: 1, qtyVenta: redondearCantidad(monto / producto.price), subtotalFijo: redondearDinero(monto),
+      qty: 1, qtyVenta: redondearCantidad(monto / producto.price), subtotalFijo: redondearDinero(redondearCantidad(monto / producto.price) * producto.price),
     })
     rubro.value = null
     enfocarCodigo()
@@ -271,6 +242,9 @@ const errorCobro = ref('')
 
 const metodo = computed(() => metodos.value.find((m) => m.code === metodoElegido.value))
 const vuelto = computed(() => Math.max(redondearDinero((Number(entregado.value) || 0) - total.value), 0))
+/** Lo que falta para llegar al total (0 si alcanza). Menos de $1 son centavos y se deja pasar. */
+const faltante = computed(() => Math.max(redondearDinero(total.value - (Number(entregado.value) || 0)), 0))
+const soloCentavos = computed(() => faltante.value > 0 && faltante.value < 1)
 const billetesRapidos = computed(() => {
   const t = total.value
   const opciones = new Set<number>([t])
@@ -290,13 +264,13 @@ function abrirCobro() {
 async function confirmarCobro() {
   errorCobro.value = ''
   const efectivo = !!metodo.value?.affectsCash
-  if (efectivo && (Number(entregado.value) || 0) < total.value) {
-    errorCobro.value = 'El monto entregado es menor al total'
+  if (efectivo && faltante.value >= 1) {
+    errorCobro.value = `El monto entregado es menor al total. Faltan ${dinero(faltante.value)}`
     return
   }
   enviando.value = true
   try {
-    const respuesta = await ventaDatos.cobrar({
+    const respuesta = await ventasApi.cobrar({
       items: carrito.value.map((l) => ({ barcode: l.codigo, quantity: l.qtyVenta ?? l.qty })),
       discount: descuento.value,
       payment: { method: metodoElegido.value, amountReceived: efectivo ? redondearDinero(Number(entregado.value)) : null },
@@ -306,8 +280,7 @@ async function confirmarCobro() {
     cobrando.value = false
     avisos.exito(`Venta registrada. Ticket #${respuesta.ticket}` + (respuesta.change > 0 ? `\nVuelto: ${dinero(respuesta.change)}` : ''))
     cargarProductos()
-    if (!esNube) sync.refrescar()
-    caja.refrescar()
+    sync.refrescar()
     enfocarCodigo()
   } catch (e) {
     errorCobro.value = e instanceof Error ? e.message : String(e)
@@ -334,15 +307,6 @@ function teclaGlobal(e: KeyboardEvent) {
 
 <template>
   <div class="p-4 lg:p-6 max-w-7xl mx-auto">
-    <div v-if="esNube" class="mb-4 p-3 rounded-lg bg-sky-50 border border-sky-200 text-sky-800 text-sm flex flex-wrap items-center gap-3">
-      <span class="flex-1 min-w-60">
-        <i class="fa-solid fa-cloud mr-1"></i>
-        <b>Venta desde la web (contingencia).</b> Tiene su propia caja; las ventas bajan solas a la PC del local.
-        <span v-if="caja.estado.open">Caja abierta con {{ dinero(caja.estado.baseAmount) }} de base.</span>
-      </span>
-      <button v-if="caja.estado.open" class="btn-secundario" @click="abrirCierre"><i class="fa-solid fa-lock"></i> Cerrar caja</button>
-    </div>
-
     <div v-if="caja.cargada && !caja.estado.open" class="mb-4">
       <AperturaCaja />
     </div>
@@ -456,7 +420,7 @@ function teclaGlobal(e: KeyboardEvent) {
             <span class="font-bold">{{ dinero(ultimaVenta.total) }}</span>
           </div>
           <div v-if="ultimaVenta.change > 0" class="text-slate-500">Vuelto: {{ dinero(ultimaVenta.change) }}</div>
-          <button class="btn-secundario w-full mt-3" @click="verVentaId = ultimaVenta.saleId"><i class="fa-solid fa-receipt"></i> {{ esNube ? "Ver detalle" : "Ver / anular" }}</button>
+          <button class="btn-secundario w-full mt-3" @click="verVentaId = ultimaVenta.saleId"><i class="fa-solid fa-receipt"></i> Ver / anular</button>
         </div>
       </aside>
     </div>
@@ -488,6 +452,12 @@ function teclaGlobal(e: KeyboardEvent) {
             <button v-for="b in billetesRapidos" :key="b" type="button" class="btn-secundario !py-1" @click="entregado = b">{{ dinero(b) }}</button>
           </div>
           <div class="flex justify-between text-lg"><span>Vuelto</span><b class="text-emerald-700">{{ dinero(vuelto) }}</b></div>
+          <p v-if="soloCentavos" class="text-sm text-amber-700 bg-amber-50 border border-amber-200 rounded-lg p-2">
+            <i class="fa-solid fa-triangle-exclamation mr-1"></i>Faltan {{ dinero(faltante) }}: son solo centavos, la venta se registra igual.
+          </p>
+          <p v-else-if="faltante >= 1" class="text-sm text-rose-600">
+            <i class="fa-solid fa-circle-exclamation mr-1"></i>Faltan {{ dinero(faltante) }} para llegar al total.
+          </p>
         </div>
         <p v-if="errorCobro" class="text-sm text-rose-600">{{ errorCobro }}</p>
       </form>
@@ -527,8 +497,6 @@ function teclaGlobal(e: KeyboardEvent) {
         <button class="btn-primario" form="form-rubro"><i class="fa-solid fa-plus"></i> Agregar</button>
       </template>
     </Modal>
-
-    <CierreCaja v-if="cerrandoCaja" :resumen="resumenCaja" @cerrar="cerrandoCaja = false" @cerrada="cajaCerrada" />
 
     <DetalleVenta v-if="verVentaId" :venta-id="verVentaId" @cerrar="verVentaId = null" @anulada="ultimaVenta = null; cargarProductos()" />
   </div>

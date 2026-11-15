@@ -86,6 +86,23 @@ class VentaYStockTest extends BaseIntegracionTest {
 	}
 
 	@Test
+	void ventaPorMontoConservaLosCentavosYLaDiferenciaMenorAUnPesoSeToleraConElEfectivo() {
+		producto("K1", "Chori", null, "100", "6800", "999999");
+		abrirCaja("1000");
+
+		// 2,206 kg x $6.800 = $15.000,80: los centavos se registran
+		VentaCheckoutResponse venta = vender("EFECTIVO", "15000", null, item("K1", "2.206"));
+		assertThat(venta.total()).isEqualByComparingTo("15000.80");
+		assertThat(venta.change()).isEqualByComparingTo("0");
+
+		// Faltar $1 o mas sigue siendo un error
+		assertThatThrownBy(() -> vender("EFECTIVO", "14999.80", null, item("K1", "2.206")))
+			.isInstanceOf(ResponseStatusException.class)
+			.hasMessageContaining("menor al total");
+		assertThat(stockDe("K1")).isEqualByComparingTo("999996.794");
+	}
+
+	@Test
 	void ventaDescuentaStockRepartiDescuentoYRegistraTesoreria() {
 		producto("A1", "Agua", null, "100", "300", "10");
 		producto("G1", "Galletas", null, "200", "700", "10");

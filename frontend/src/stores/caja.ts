@@ -1,6 +1,6 @@
 import { defineStore } from 'pinia'
 import { ref } from 'vue'
-import { ventaDatos } from '@/datos/venta'
+import { tesoreriaApi } from '@/api/local'
 import type { EstadoCaja } from '@/api/tipos'
 
 export const useCaja = defineStore('caja', () => {
@@ -9,7 +9,7 @@ export const useCaja = defineStore('caja', () => {
 
   async function refrescar() {
     try {
-      estado.value = await ventaDatos.estadoCaja()
+      estado.value = await tesoreriaApi.estadoCaja()
     } finally {
       cargada.value = true
     }
